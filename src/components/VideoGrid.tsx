@@ -1,7 +1,7 @@
 import React from 'react'
 import { PeerConnection } from '../hooks/useWebRTC'
 import { Participant } from '../lib/supabase'
-import { Mic, MicOff, Video, VideoOff, User } from 'lucide-react'
+import { Mic, MicOff, Video, VideoOff, User, Wifi, WifiOff } from 'lucide-react'
 
 interface VideoGridProps {
   localVideoRef: React.RefObject<HTMLVideoElement>
@@ -10,6 +10,7 @@ interface VideoGridProps {
   participants: Participant[]
   isVideoEnabled: boolean
   isAudioEnabled: boolean
+  connectionStates?: Map<string, RTCPeerConnectionState>
 }
 
 export const VideoGrid: React.FC<VideoGridProps> = ({
@@ -18,140 +19,222 @@ export const VideoGrid: React.FC<VideoGridProps> = ({
   peers,
   participants,
   isVideoEnabled,
-  isAudioEnabled
+  isAudioEnabled,
+  connectionStates = new Map()
 }) => {
-  const getGridCols = (count: number) => {
-    if (count <= 1) return 'grid-cols-1'
-    if (count <= 2) return 'grid-cols-2'
-    if (count <= 4) return 'grid-cols-2'
-    if (count <= 6) return 'grid-cols-3'
-    return 'grid-cols-4'
+  const getGridLayout = (count: number) => {
+    if (count <= 1) return { cols: 'grid-cols-1', rows: 'grid-rows-1' }
+    if (count <= 2) return { cols: 'grid-cols-2', rows: 'grid-rows-1' }
+    if (count <= 4) return { cols: 'grid-cols-2', rows: 'grid-rows-2' }
+    if (count <= 6) return { cols: 'grid-cols-3', rows: 'grid-rows-2' }
+    if (count <= 9) return { cols: 'grid-cols-3', rows: 'grid-rows-3' }
+    return { cols: 'grid-cols-4', rows: 'grid-rows-3' }
   }
 
-  const allParticipants = [localParticipant, ...participants.filter(p => p.id !== localParticipant.id)]
-  const gridCols = getGridCols(allParticipants.length)
+  const allParticipants = [localParticipant, ...participants]
+  const { cols, rows } = getGridLayout(allParticipants.length)
 
   return (
-    <div className={`grid ${gridCols} gap-4 h-full p-4`}>
+    <div className={`grid ${cols} ${rows} gap-2 h-full p-4 auto-rows-fr`}>
       {/* Local video */}
-      <div className="relative bg-gray-900 rounded-lg overflow-hidden aspect-video">
-        <video
-          ref={localVideoRef}
-          autoPlay
-          muted
-          playsInline
-          className={`w-full h-full object-cover ${!isVideoEnabled ? 'opacity-0' : ''}`}
-        />
-        
-        {!isVideoEnabled && (
-          <div className="absolute inset-0 flex items-center justify-center bg-gray-800">
-            <div className="w-16 h-16 bg-purple-600 rounded-full flex items-center justify-center">
-              <User size={32} className="text-white" />
-            </div>
-          </div>
-        )}
-        
-        <div className="absolute bottom-4 left-4 flex gap-2">
-          <div className={`p-2 rounded-full ${isAudioEnabled ? 'bg-green-600' : 'bg-red-600'}`}>
-            {isAudioEnabled ? <Mic size={16} className="text-white" /> : <MicOff size={16} className="text-white" />}
-          </div>
-          <div className={`p-2 rounded-full ${isVideoEnabled ? 'bg-green-600' : 'bg-red-600'}`}>
-            {isVideoEnabled ? <Video size={16} className="text-white" /> : <VideoOff size={16} className="text-white" />}
-          </div>
-        </div>
-        
-        <div className="absolute bottom-4 right-4 bg-black bg-opacity-50 px-2 py-1 rounded text-white text-sm">
-          {localParticipant.name} (You)
-        </div>
-      </div>
+      <LocalVideo
+        videoRef={localVideoRef}
+        participant={localParticipant}
+        isVideoEnabled={isVideoEnabled}
+        isAudioEnabled={isAudioEnabled}
+      />
 
       {/* Remote videos */}
-      {Array.from(peers.values()).map((peerConnection) => {
-        const participant = participants.find(p => p.id === peerConnection.peerId)
-        if (!participant) return null
-
+      {participants.map((participant) => {
+        const peerConnection = peers.get(participant.id)
+        const connectionState = connectionStates.get(participant.id)
+        
         return (
           <RemoteVideo
-            key={peerConnection.peerId}
-            peerConnection={peerConnection}
+            key={participant.id}
             participant={participant}
+            peerConnection={peerConnection}
+            connectionState={connectionState}
           />
         )
       })}
-
-      {/* Placeholder videos for participants without peer connections */}
-      {participants
-        .filter(p => p.id !== localParticipant.id && !peers.has(p.id))
-        .map((participant) => (
-          <PlaceholderVideo key={participant.id} participant={participant} />
-        ))}
     </div>
   )
 }
 
-const RemoteVideo: React.FC<{
-  peerConnection: PeerConnection
+const LocalVideo: React.FC<{
+  videoRef: React.RefObject<HTMLVideoElement>
   participant: Participant
-}> = ({ peerConnection, participant }) => {
-  const videoRef = React.useRef<HTMLVideoElement>(null)
-
-  React.useEffect(() => {
-    if (videoRef.current && peerConnection.stream) {
-      videoRef.current.srcObject = peerConnection.stream
-    }
-  }, [peerConnection.stream])
-
+  isVideoEnabled: boolean
+  isAudioEnabled: boolean
+}> = ({ videoRef, participant, isVideoEnabled, isAudioEnabled }) => {
   return (
-    <div className="relative bg-gray-900 rounded-lg overflow-hidden aspect-video">
+    <div className="relative bg-gray-900 rounded-lg overflow-hidden aspect-video group">
       <video
         ref={videoRef}
         autoPlay
+        muted
         playsInline
-        className={`w-full h-full object-cover ${!participant.is_video_on ? 'opacity-0' : ''}`}
+        className={`w-full h-full object-cover transition-opacity duration-300 ${
+          !isVideoEnabled ? 'opacity-0' : ''
+        }`}
       />
       
-      {!participant.is_video_on && (
-        <div className="absolute inset-0 flex items-center justify-center bg-gray-800">
-          <div className="w-16 h-16 bg-blue-600 rounded-full flex items-center justify-center">
+      {!isVideoEnabled && (
+        <div className="absolute inset-0 flex items-center justify-center bg-gradient-to-br from-purple-600 to-blue-600">
+          <div className="w-16 h-16 bg-white/20 rounded-full flex items-center justify-center backdrop-blur-sm">
             <User size={32} className="text-white" />
           </div>
         </div>
       )}
       
-      <div className="absolute bottom-4 left-4 flex gap-2">
-        <div className={`p-2 rounded-full ${participant.is_audio_on ? 'bg-green-600' : 'bg-red-600'}`}>
-          {participant.is_audio_on ? <Mic size={16} className="text-white" /> : <MicOff size={16} className="text-white" />}
+      {/* Controls overlay */}
+      <div className="absolute bottom-3 left-3 flex gap-2">
+        <div className={`p-2 rounded-full backdrop-blur-sm ${
+          isAudioEnabled ? 'bg-green-600/80' : 'bg-red-600/80'
+        }`}>
+          {isAudioEnabled ? (
+            <Mic size={14} className="text-white" />
+          ) : (
+            <MicOff size={14} className="text-white" />
+          )}
         </div>
-        <div className={`p-2 rounded-full ${participant.is_video_on ? 'bg-green-600' : 'bg-red-600'}`}>
-          {participant.is_video_on ? <Video size={16} className="text-white" /> : <VideoOff size={16} className="text-white" />}
+        <div className={`p-2 rounded-full backdrop-blur-sm ${
+          isVideoEnabled ? 'bg-green-600/80' : 'bg-red-600/80'
+        }`}>
+          {isVideoEnabled ? (
+            <Video size={14} className="text-white" />
+          ) : (
+            <VideoOff size={14} className="text-white" />
+          )}
         </div>
       </div>
       
-      <div className="absolute bottom-4 right-4 bg-black bg-opacity-50 px-2 py-1 rounded text-white text-sm">
-        {participant.name}
+      {/* Name tag */}
+      <div className="absolute bottom-3 right-3 bg-black/60 backdrop-blur-sm px-3 py-1 rounded-full text-white text-sm font-medium">
+        {participant.name} (You)
       </div>
-      
+
+      {/* Speaking indicator */}
       {participant.status === 'talking' && (
-        <div className="absolute inset-0 border-4 border-green-500 rounded-lg pointer-events-none" />
+        <div className="absolute inset-0 border-4 border-green-400 rounded-lg pointer-events-none animate-pulse" />
       )}
     </div>
   )
 }
 
-const PlaceholderVideo: React.FC<{ participant: Participant }> = ({ participant }) => {
+const RemoteVideo: React.FC<{
+  participant: Participant
+  peerConnection?: PeerConnection
+  connectionState?: RTCPeerConnectionState
+}> = ({ participant, peerConnection, connectionState }) => {
+  const videoRef = React.useRef<HTMLVideoElement>(null)
+
+  React.useEffect(() => {
+    if (videoRef.current && peerConnection?.stream) {
+      videoRef.current.srcObject = peerConnection.stream
+    }
+  }, [peerConnection?.stream])
+
+  const getConnectionIcon = () => {
+    switch (connectionState) {
+      case 'connecting':
+        return <Wifi size={16} className="text-yellow-400 animate-pulse" />
+      case 'connected':
+        return <Wifi size={16} className="text-green-400" />
+      case 'failed':
+      case 'disconnected':
+        return <WifiOff size={16} className="text-red-400" />
+      default:
+        return null
+    }
+  }
+
+  const getConnectionText = () => {
+    switch (connectionState) {
+      case 'connecting':
+        return 'Connecting...'
+      case 'failed':
+        return 'Connection failed'
+      case 'disconnected':
+        return 'Reconnecting...'
+      default:
+        return null
+    }
+  }
+
   return (
-    <div className="relative bg-gray-900 rounded-lg overflow-hidden aspect-video flex items-center justify-center">
-      <div className="w-16 h-16 bg-gray-600 rounded-full flex items-center justify-center">
-        <User size={32} className="text-white" />
+    <div className="relative bg-gray-900 rounded-lg overflow-hidden aspect-video group">
+      <video
+        ref={videoRef}
+        autoPlay
+        playsInline
+        className={`w-full h-full object-cover transition-opacity duration-300 ${
+          !participant.is_video_on || !peerConnection?.stream ? 'opacity-0' : ''
+        }`}
+      />
+      
+      {(!participant.is_video_on || !peerConnection?.stream) && (
+        <div className="absolute inset-0 flex items-center justify-center bg-gradient-to-br from-blue-600 to-purple-600">
+          <div className="w-16 h-16 bg-white/20 rounded-full flex items-center justify-center backdrop-blur-sm">
+            <User size={32} className="text-white" />
+          </div>
+        </div>
+      )}
+      
+      {/* Connection status overlay */}
+      {(connectionState === 'connecting' || connectionState === 'failed' || connectionState === 'disconnected') && (
+        <div className="absolute inset-0 flex items-center justify-center bg-black/60 backdrop-blur-sm">
+          <div className="text-center text-white">
+            {getConnectionIcon()}
+            <p className="mt-2 text-sm">{getConnectionText()}</p>
+          </div>
+        </div>
+      )}
+      
+      {/* Controls overlay */}
+      <div className="absolute bottom-3 left-3 flex gap-2">
+        <div className={`p-2 rounded-full backdrop-blur-sm ${
+          participant.is_audio_on ? 'bg-green-600/80' : 'bg-red-600/80'
+        }`}>
+          {participant.is_audio_on ? (
+            <Mic size={14} className="text-white" />
+          ) : (
+            <MicOff size={14} className="text-white" />
+          )}
+        </div>
+        <div className={`p-2 rounded-full backdrop-blur-sm ${
+          participant.is_video_on ? 'bg-green-600/80' : 'bg-red-600/80'
+        }`}>
+          {participant.is_video_on ? (
+            <Video size={14} className="text-white" />
+          ) : (
+            <VideoOff size={14} className="text-white" />
+          )}
+        </div>
+        {getConnectionIcon() && (
+          <div className="p-2 rounded-full backdrop-blur-sm bg-gray-600/80">
+            {getConnectionIcon()}
+          </div>
+        )}
       </div>
       
-      <div className="absolute bottom-4 right-4 bg-black bg-opacity-50 px-2 py-1 rounded text-white text-sm">
+      {/* Name tag */}
+      <div className="absolute bottom-3 right-3 bg-black/60 backdrop-blur-sm px-3 py-1 rounded-full text-white text-sm font-medium">
         {participant.name}
       </div>
-      
-      <div className="absolute bottom-4 left-4 bg-yellow-600 px-2 py-1 rounded text-white text-xs">
-        Connecting...
-      </div>
+
+      {/* Speaking indicator */}
+      {participant.status === 'talking' && connectionState === 'connected' && (
+        <div className="absolute inset-0 border-4 border-green-400 rounded-lg pointer-events-none animate-pulse" />
+      )}
+
+      {/* Host indicator */}
+      {participant.role === 'host' && (
+        <div className="absolute top-3 left-3 bg-yellow-600/80 backdrop-blur-sm px-2 py-1 rounded-full text-white text-xs font-medium">
+          Host
+        </div>
+      )}
     </div>
   )
 }

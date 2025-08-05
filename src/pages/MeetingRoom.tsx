@@ -5,23 +5,30 @@ import { MeetingControls } from '../components/MeetingControls'
 import { ChatPanel } from '../components/ChatPanel'
 import { ParticipantsPanel } from '../components/ParticipantsPanel'
 import { useWebRTC } from '../hooks/useWebRTC'
-import { supabase, Meeting, Participant } from '../lib/supabase'
+import { useParticipants } from '../hooks/useParticipants'
+import { supabase, Meeting, Participant, joinMeeting } from '../lib/supabase'
 import { Button } from '../components/ui/Button'
 import { Input } from '../components/ui/Input'
+import { Loader2, AlertCircle } from 'lucide-react'
 
 export const MeetingRoom: React.FC = () => {
   const { code } = useParams<{ code: string }>()
   const navigate = useNavigate()
   
   const [meeting, setMeeting] = useState<Meeting | null>(null)
-  const [participants, setParticipants] = useState<Participant[]>([])
   const [currentParticipant, setCurrentParticipant] = useState<Participant | null>(null)
   const [isJoined, setIsJoined] = useState(false)
   const [joinForm, setJoinForm] = useState({ name: '', password: '' })
   const [showChat, setShowChat] = useState(false)
   const [showParticipants, setShowParticipants] = useState(false)
   const [isLoading, setIsLoading] = useState(true)
+  const [isJoining, setIsJoining] = useState(false)
   const [error, setError] = useState<string | null>(null)
+
+  const { participants, otherParticipants, updateParticipantStatus, removeParticipant } = useParticipants(
+    meeting?.id || '', 
+    currentParticipant?.id
+  )
 
   const {
     localVideoRef,
@@ -29,13 +36,17 @@ export const MeetingRoom: React.FC = () => {
     isVideoEnabled,
     isAudioEnabled,
     isScreenSharing,
+    connectionStates,
     toggleVideo,
     toggleAudio,
     startScreenShare,
-    stopScreenShare
-  } = useWebRTC(code || '', currentParticipant?.id || '')
+    stopScreenShare,
+    connectToPeer,
+    removePeer,
+    cleanup
+  } = useWebRTC(meeting?.id || '', currentParticipant?.id || '')
 
-  // Load meeting and setup subscriptions
+  // Load meeting on mount
   useEffect(() => {
     if (!code) {
       navigate('/')
@@ -45,32 +56,23 @@ export const MeetingRoom: React.FC = () => {
     loadMeeting()
   }, [code])
 
-  // Subscribe to participants changes
+  // Connect to new participants
   useEffect(() => {
-    if (!meeting) return
+    if (!currentParticipant || !isJoined) return
 
-    loadParticipants()
+    otherParticipants.forEach(participant => {
+      if (participant.peer_id && !peers.has(participant.id)) {
+        connectToPeer(participant.id)
+      }
+    })
+  }, [otherParticipants, currentParticipant, isJoined, peers, connectToPeer])
 
-    const channel = supabase
-      .channel(`meeting:${meeting.id}`)
-      .on(
-        'postgres_changes',
-        {
-          event: '*',
-          schema: 'public',
-          table: 'participants',
-          filter: `meeting_id=eq.${meeting.id}`
-        },
-        () => {
-          loadParticipants()
-        }
-      )
-      .subscribe()
-
+  // Cleanup on unmount
+  useEffect(() => {
     return () => {
-      supabase.removeChannel(channel)
+      cleanup()
     }
-  }, [meeting])
+  }, [cleanup])
 
   const loadMeeting = async () => {
     try {
@@ -86,6 +88,12 @@ export const MeetingRoom: React.FC = () => {
         return
       }
 
+      // Check if meeting has expired
+      if (new Date(data.expires_at) < new Date()) {
+        setError('Meeting has expired')
+        return
+      }
+
       setMeeting(data)
     } catch (error) {
       console.error('Error loading meeting:', error)
@@ -95,67 +103,41 @@ export const MeetingRoom: React.FC = () => {
     }
   }
 
-  const loadParticipants = async () => {
-    if (!meeting) return
-
-    const { data, error } = await supabase
-      .from('participants')
-      .select('*')
-      .eq('meeting_id', meeting.id)
-      .neq('status', 'left')
-      .order('joined_at', { ascending: true })
-
-    if (error) {
-      console.error('Error loading participants:', error)
-      return
-    }
-
-    setParticipants(data || [])
-  }
-
-  const joinMeeting = async () => {
+  const handleJoinMeeting = async () => {
     if (!meeting || !joinForm.name.trim()) return
 
-    // Check password if required
-    if (meeting.access_level === 'password' && meeting.password !== joinForm.password) {
-      setError('Incorrect password')
-      return
-    }
+    setIsJoining(true)
+    setError(null)
 
     try {
-      const { data, error } = await supabase
-        .from('participants')
-        .insert({
-          meeting_id: meeting.id,
-          name: joinForm.name.trim(),
-          role: participants.length === 0 ? 'host' : 'participant'
-        })
-        .select()
-        .single()
+      const { participant } = await joinMeeting(
+        meeting.meeting_code,
+        joinForm.name.trim(),
+        joinForm.password || undefined
+      )
 
-      if (error) throw error
-
-      setCurrentParticipant(data)
+      setCurrentParticipant(participant)
       setIsJoined(true)
-      setError(null)
 
       // Log the join event
       await supabase
         .from('meeting_logs')
         .insert({
           meeting_id: meeting.id,
-          participant_id: data.id,
+          participant_id: participant.id,
           action_type: 'join',
-          details: { name: data.name }
+          details: { name: participant.name }
         })
 
-    } catch (error) {
+    } catch (error: any) {
       console.error('Error joining meeting:', error)
-      setError('Error joining meeting')
+      setError(error.message || 'Error joining meeting')
+    } finally {
+      setIsJoining(false)
     }
   }
 
-  const leaveMeeting = async () => {
+  const handleLeaveMeeting = async () => {
     if (!currentParticipant || !meeting) return
 
     try {
@@ -178,20 +160,36 @@ export const MeetingRoom: React.FC = () => {
           details: { name: currentParticipant.name }
         })
 
+      cleanup()
       navigate('/')
     } catch (error) {
       console.error('Error leaving meeting:', error)
+      navigate('/')
     }
   }
 
-  const shareMeeting = () => {
+  const handleShareMeeting = async () => {
     const meetingUrl = `${window.location.origin}/meet/${code}`
-    navigator.clipboard.writeText(meetingUrl)
-    // You could show a toast notification here
-    alert('Meeting link copied to clipboard!')
+    
+    if (navigator.share) {
+      try {
+        await navigator.share({
+          title: `Join ${meeting?.title || 'Meeting'}`,
+          text: `Join me in this video meeting`,
+          url: meetingUrl
+        })
+      } catch (error) {
+        // Fallback to clipboard
+        await navigator.clipboard.writeText(meetingUrl)
+        alert('Meeting link copied to clipboard!')
+      }
+    } else {
+      await navigator.clipboard.writeText(meetingUrl)
+      alert('Meeting link copied to clipboard!')
+    }
   }
 
-  const toggleScreenShare = () => {
+  const handleToggleScreenShare = () => {
     if (isScreenSharing) {
       stopScreenShare()
     } else {
@@ -199,11 +197,27 @@ export const MeetingRoom: React.FC = () => {
     }
   }
 
+  const handleRemoveParticipant = async (participantId: string) => {
+    if (currentParticipant?.role !== 'host') return
+    
+    await removeParticipant(participantId)
+    removePeer(participantId)
+  }
+
+  const handleMuteParticipant = async (participantId: string) => {
+    if (currentParticipant?.role !== 'host') return
+    
+    await updateParticipantStatus(participantId, { is_audio_on: false })
+  }
+
   // Loading state
   if (isLoading) {
     return (
       <div className="min-h-screen bg-gray-900 flex items-center justify-center">
-        <div className="text-white text-xl">Loading meeting...</div>
+        <div className="flex items-center gap-3 text-white">
+          <Loader2 className="animate-spin" size={24} />
+          <span className="text-xl">Loading meeting...</span>
+        </div>
       </div>
     )
   }
@@ -212,7 +226,8 @@ export const MeetingRoom: React.FC = () => {
   if (error) {
     return (
       <div className="min-h-screen bg-gray-900 flex items-center justify-center">
-        <div className="text-center">
+        <div className="text-center max-w-md">
+          <AlertCircle className="mx-auto mb-4 text-red-400" size={48} />
           <div className="text-red-400 text-xl mb-4">{error}</div>
           <Button onClick={() => navigate('/')} variant="primary">
             Go Home
@@ -240,6 +255,7 @@ export const MeetingRoom: React.FC = () => {
               placeholder="Enter your name"
               value={joinForm.name}
               onChange={(e) => setJoinForm(prev => ({ ...prev, name: e.target.value }))}
+              onKeyPress={(e) => e.key === 'Enter' && !meeting?.password && handleJoinMeeting()}
               className="bg-white/10 border-white/20 text-white placeholder-gray-400"
             />
 
@@ -250,25 +266,37 @@ export const MeetingRoom: React.FC = () => {
                 placeholder="Enter password"
                 value={joinForm.password}
                 onChange={(e) => setJoinForm(prev => ({ ...prev, password: e.target.value }))}
+                onKeyPress={(e) => e.key === 'Enter' && handleJoinMeeting()}
                 className="bg-white/10 border-white/20 text-white placeholder-gray-400"
               />
             )}
 
             {error && (
-              <div className="text-red-400 text-sm text-center">
+              <div className="text-red-400 text-sm text-center bg-red-400/10 p-3 rounded-lg">
                 {error}
               </div>
             )}
 
             <Button
-              onClick={joinMeeting}
+              onClick={handleJoinMeeting}
               variant="primary"
               size="lg"
               className="w-full"
-              disabled={!joinForm.name.trim()}
+              disabled={!joinForm.name.trim() || isJoining}
             >
-              Join Meeting
+              {isJoining ? (
+                <div className="flex items-center gap-2">
+                  <Loader2 className="animate-spin" size={20} />
+                  Joining...
+                </div>
+              ) : (
+                'Join Meeting'
+              )}
             </Button>
+          </div>
+
+          <div className="mt-6 text-center text-sm text-gray-400">
+            <p>By joining, you agree to our terms of service</p>
           </div>
         </div>
       </div>
@@ -276,36 +304,43 @@ export const MeetingRoom: React.FC = () => {
   }
 
   return (
-    <div className="h-screen bg-gray-900 flex relative">
+    <div className="h-screen bg-gray-900 flex relative overflow-hidden">
       {/* Main Video Area */}
-      <div className={`flex-1 flex flex-col ${(showChat || showParticipants) ? 'mr-80' : ''}`}>
+      <div className={`flex-1 flex flex-col transition-all duration-300 ${(showChat || showParticipants) ? 'mr-80' : ''}`}>
         <VideoGrid
           localVideoRef={localVideoRef}
           localParticipant={currentParticipant!}
           peers={peers}
-          participants={participants.filter(p => p.id !== currentParticipant?.id)}
+          participants={otherParticipants}
           isVideoEnabled={isVideoEnabled}
           isAudioEnabled={isAudioEnabled}
+          connectionStates={connectionStates}
         />
       </div>
 
       {/* Chat Panel */}
       {showChat && (
-        <ChatPanel
-          meetingId={meeting!.id}
-          currentParticipant={currentParticipant!}
-          participants={participants}
-          onClose={() => setShowChat(false)}
-        />
+        <div className="absolute right-0 top-0 h-full z-10">
+          <ChatPanel
+            meetingId={meeting!.id}
+            currentParticipant={currentParticipant!}
+            participants={participants}
+            onClose={() => setShowChat(false)}
+          />
+        </div>
       )}
 
       {/* Participants Panel */}
       {showParticipants && (
-        <ParticipantsPanel
-          participants={participants}
-          currentParticipant={currentParticipant!}
-          onClose={() => setShowParticipants(false)}
-        />
+        <div className="absolute right-0 top-0 h-full z-10">
+          <ParticipantsPanel
+            participants={participants}
+            currentParticipant={currentParticipant!}
+            onClose={() => setShowParticipants(false)}
+            onRemoveParticipant={handleRemoveParticipant}
+            onMuteParticipant={handleMuteParticipant}
+          />
+        </div>
       )}
 
       {/* Meeting Controls */}
@@ -315,13 +350,27 @@ export const MeetingRoom: React.FC = () => {
         isScreenSharing={isScreenSharing}
         onToggleVideo={toggleVideo}
         onToggleAudio={toggleAudio}
-        onToggleScreenShare={toggleScreenShare}
-        onToggleChat={() => setShowChat(!showChat)}
-        onToggleParticipants={() => setShowParticipants(!showParticipants)}
-        onLeaveMeeting={leaveMeeting}
-        onShareMeeting={shareMeeting}
+        onToggleScreenShare={handleToggleScreenShare}
+        onToggleChat={() => {
+          setShowChat(!showChat)
+          setShowParticipants(false)
+        }}
+        onToggleParticipants={() => {
+          setShowParticipants(!showParticipants)
+          setShowChat(false)
+        }}
+        onLeaveMeeting={handleLeaveMeeting}
+        onShareMeeting={handleShareMeeting}
         participantCount={participants.length}
       />
+
+      {/* Connection Status Indicator */}
+      {Array.from(connectionStates.entries()).some(([_, state]) => state === 'connecting' || state === 'failed') && (
+        <div className="absolute top-4 right-4 bg-yellow-600 text-white px-3 py-1 rounded-lg text-sm">
+          {Array.from(connectionStates.entries()).filter(([_, state]) => state === 'connecting').length > 0 && 'Connecting...'}
+          {Array.from(connectionStates.entries()).filter(([_, state]) => state === 'failed').length > 0 && 'Connection issues'}
+        </div>
+      )}
     </div>
   )
 }
